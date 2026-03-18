@@ -4,10 +4,6 @@
   "description": "A Chrome extension that runs only on LinkedIn.",
   "version": "0.1.0",
   "minimum_chrome_version": "114",
-  "permissions": [
-    "storage",
-    "tabs"
-  ],
   "background": {
     "service_worker": "background.js"
   },
@@ -28,7 +24,6 @@
     }
   ],
   "action": {
-    "default_title": "linkedin-connect",
-    "default_popup": "popup.html"
+    "default_title": "linkedin-connect"
   }
 }

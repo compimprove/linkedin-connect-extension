@@ -6,9 +6,6 @@ const MAX_CONNECTS_PER_SESSION = 70;
 const MATCHED_BUTTON_CLASS = "linkedin-connect-match-button";
 const PROCESSED_BUTTON_ATTR = "data-linkedin-connect-processed";
 const WEEKLY_LIMIT_TEXT = "reached the weekly limit for connection invitations";
-const MAIN_FEED_CONTAINER_SELECTOR = '[componentkey="container-update-list_mainFeed-lazy-container"]';
-const HIDDEN_FEED_CHILD_ATTR = "data-linkedin-connect-feed-hidden";
-const HIDE_FEED_SETTING_KEY = "hideLinkedinMainFeed";
 const TITLE_SCORING = {
   strongInclude: [
     "software engineer",
@@ -112,8 +109,7 @@ const state = {
   isBlockedByWeeklyLimit: false,
   isSyncScheduled: false,
   lastDialog: null,
-  nonMatchingProfiles: new Map(),
-  hideMainFeedEnabled: false
+  nonMatchingProfiles: new Map()
 };
 
 if (LINKEDIN_HOSTS.has(window.location.hostname)) {
@@ -122,8 +118,6 @@ if (LINKEDIN_HOSTS.has(window.location.hostname)) {
 
 function startLinkedinConnect() {
   injectPanelStyles();
-  initializeFeedSetting();
-  registerRuntimeListeners();
   syncPanel();
 
   const observer = new MutationObserver((mutations) => {
@@ -154,8 +148,6 @@ function scheduleSync() {
 }
 
 function syncPanel() {
-  syncMainFeedVisibility();
-
   if (hasWeeklyInvitationLimitAlert()) {
     handleWeeklyLimitReached();
   }
@@ -196,75 +188,6 @@ function syncPanel() {
   }
 
   updatePanel();
-}
-
-function initializeFeedSetting() {
-  chrome.storage.local.get({ [HIDE_FEED_SETTING_KEY]: false }, (result) => {
-    state.hideMainFeedEnabled = Boolean(result[HIDE_FEED_SETTING_KEY]);
-    syncMainFeedVisibility();
-  });
-
-  chrome.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName !== "local" || !changes[HIDE_FEED_SETTING_KEY]) {
-      return;
-    }
-
-    state.hideMainFeedEnabled = Boolean(changes[HIDE_FEED_SETTING_KEY].newValue);
-    syncMainFeedVisibility();
-  });
-}
-
-function registerRuntimeListeners() {
-  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-    if (!message || typeof message !== "object") {
-      return;
-    }
-
-    if (message.type === "linkedin-connect:set-hide-main-feed") {
-      state.hideMainFeedEnabled = Boolean(message.enabled);
-      syncMainFeedVisibility();
-      sendResponse({ ok: true, enabled: state.hideMainFeedEnabled });
-    }
-
-    if (message.type === "linkedin-connect:get-hide-main-feed-state") {
-      sendResponse({ enabled: state.hideMainFeedEnabled });
-    }
-  });
-}
-
-function syncMainFeedVisibility() {
-  const feedContainers = document.querySelectorAll(MAIN_FEED_CONTAINER_SELECTOR);
-
-  for (const container of feedContainers) {
-    toggleMainFeedChildren(container, state.hideMainFeedEnabled);
-  }
-}
-
-function toggleMainFeedChildren(container, shouldHide) {
-  const children = Array.from(container.children);
-
-  children.forEach((child, index) => {
-    if (!(child instanceof HTMLElement) || index === 0) {
-      return;
-    }
-
-    if (shouldHide) {
-      if (!child.dataset.linkedinConnectOriginalDisplay) {
-        child.dataset.linkedinConnectOriginalDisplay = child.style.display || "";
-      }
-      child.style.display = "none";
-      child.setAttribute(HIDDEN_FEED_CHILD_ATTR, "true");
-      return;
-    }
-
-    if (child.getAttribute(HIDDEN_FEED_CHILD_ATTR) !== "true") {
-      return;
-    }
-
-    child.style.display = child.dataset.linkedinConnectOriginalDisplay || "";
-    delete child.dataset.linkedinConnectOriginalDisplay;
-    child.removeAttribute(HIDDEN_FEED_CHILD_ATTR);
-  });
 }
 
 function findTargetDialog() {
