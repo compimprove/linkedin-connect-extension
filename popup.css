@@ -1,0 +1,44 @@
+body {
+  margin: 0;
+  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: #f3f6f8;
+  color: #0f172a;
+}
+
+.popup {
+  width: 280px;
+  padding: 16px;
+}
+
+.popup__title {
+  margin: 0;
+  font-size: 18px;
+}
+
+.popup__description {
+  margin: 8px 0 12px;
+  color: #475569;
+}
+
+.popup__toggle {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: 12px;
+  border-radius: 12px;
+  background: #ffffff;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+}
+
+.popup__toggle input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+}
+
+.popup__status {
+  min-height: 20px;
+  margin: 12px 0 0;
+  color: #0a66c2;
+  font-size: 13px;
+}
