@@ -1,11 +1,14 @@
 const LINKEDIN_HOSTS = new Set(["www.linkedin.com", "linkedin.com"]);
-const TARGET_TITLE = "People you may know based on your recent activity";
+const GROW_PATH = "/mynetwork/grow";
 const PANEL_ID = "linkedin-connect-panel";
 const MIN_MUTUAL_CONNECTIONS = 100;
 const MAX_CONNECTS_PER_SESSION = 70;
 const MATCHED_BUTTON_CLASS = "linkedin-connect-match-button";
+const PROCESSED_MATCHED_BUTTON_CLASS = "linkedin-connect-processed-button";
 const PROCESSED_BUTTON_ATTR = "data-linkedin-connect-processed";
 const WEEKLY_LIMIT_TEXT = "reached the weekly limit for connection invitations";
+const INVITE_MODAL_TITLE = "Add a note to your invitation?";
+const SEND_WITHOUT_NOTE_LABEL = "Send without a note";
 const TITLE_SCORING = {
   strongInclude: [
     "software engineer",
@@ -30,6 +33,7 @@ const TITLE_SCORING = {
     "ml engineer",
     "machine learning engineer",
     "business analyst",
+    "business development expertise",
     "it business analyst",
     "talent acquisition",
     "talent acquisition specialist",
@@ -104,11 +108,10 @@ const state = {
   isRunning: false,
   loopToken: 0,
   lastCount: 0,
-  lastMatchCount: 0,
+  lastActionableMatchCount: 0,
   sessionConnectCount: 0,
   isBlockedByWeeklyLimit: false,
   isSyncScheduled: false,
-  lastDialog: null,
   nonMatchingProfiles: new Map()
 };
 
@@ -152,12 +155,11 @@ function syncPanel() {
     handleWeeklyLimitReached();
   }
 
-  const targetDialog = findTargetDialog();
+  const scanRoot = getActiveTarget();
   const existingPanel = document.getElementById(PANEL_ID);
 
-  if (!targetDialog) {
+  if (!scanRoot) {
     stopLoop();
-    state.lastDialog = null;
     state.nonMatchingProfiles.clear();
     if (existingPanel) {
       existingPanel.remove();
@@ -165,42 +167,38 @@ function syncPanel() {
     return;
   }
 
-  if (getComputedStyle(targetDialog).position === "static") {
-    targetDialog.style.position = "relative";
-  }
-
-  targetDialog.style.overflow = "visible";
-
-  if (existingPanel && existingPanel.parentElement !== targetDialog) {
-    existingPanel.remove();
-  }
-
   const panel = document.getElementById(PANEL_ID) || createPanel();
-  if (panel.parentElement !== targetDialog) {
-    targetDialog.appendChild(panel);
+  if (panel.parentElement !== document.body) {
+    panel.dataset.mode = "fixed";
+    document.body.appendChild(panel);
   }
 
-  if (state.lastDialog !== targetDialog) {
-    refreshDialogMetrics(targetDialog);
-    state.lastDialog = targetDialog;
-  } else {
-    highlightMatchingProfiles(targetDialog);
-  }
-
+  refreshDialogMetrics(scanRoot);
   updatePanel();
 }
 
-function findTargetDialog() {
-  const dialogs = document.querySelectorAll("dialog[open]");
+function getActiveTarget() {
+  return findGrowPageRoot();
+}
 
-  for (const dialog of dialogs) {
-    const heading = dialog.querySelector("h1, h2, h3, header h1, header h2, header h3");
-    if (heading && normalizeText(heading.textContent) === TARGET_TITLE) {
-      return dialog;
-    }
+function findGrowPageRoot() {
+  if (!isGrowPage()) {
+    return null;
   }
 
-  return null;
+  return document.querySelector('[role="main"][data-sdui-screen*="Grow"]')
+    || document.querySelector('[data-sdui-screen*="mynetwork.Grow"]')
+    || document.querySelector('[data-sdui-screen*="Grow"]')
+    || document.querySelector('[role="main"]');
+}
+
+function isGrowPage() {
+  return normalizePath(window.location.pathname) === GROW_PATH;
+}
+
+function normalizePath(pathname) {
+  const normalized = pathname.replace(/\/+$/, "");
+  return normalized || "/";
 }
 
 function createPanel() {
@@ -244,20 +242,24 @@ function updatePanel() {
   const status = panel.querySelector('[data-role="status"]');
   const list = panel.querySelector('[data-role="list"]');
   const count = state.lastCount;
-  const matchCount = state.lastMatchCount;
+  const actionableMatchCount = state.lastActionableMatchCount;
 
   if (status) {
     if (state.isBlockedByWeeklyLimit) {
       status.textContent = "Blocked: LinkedIn weekly invitation limit reached. Automation is locked for this page.";
     } else {
       status.textContent = state.isRunning
-        ? `${count} profiles found, ${matchCount} visible matches (>= ${MIN_MUTUAL_CONNECTIONS}). Connected ${state.sessionConnectCount}/${MAX_CONNECTS_PER_SESSION}.`
-        : `${count} profiles found, ${matchCount} matches (>= ${MIN_MUTUAL_CONNECTIONS}). Connected ${state.sessionConnectCount}/${MAX_CONNECTS_PER_SESSION}.`;
+        ? `${count} profiles found, ${actionableMatchCount} visible matches (>= ${MIN_MUTUAL_CONNECTIONS}). Connected ${state.sessionConnectCount}/${MAX_CONNECTS_PER_SESSION}.`
+        : `${count} profiles found, ${actionableMatchCount} matches (>= ${MIN_MUTUAL_CONNECTIONS}). Connected ${state.sessionConnectCount}/${MAX_CONNECTS_PER_SESSION}.`;
     }
   }
 
   if (button) {
-    button.textContent = state.isBlockedByWeeklyLimit ? "Blocked" : (state.isRunning ? "Stop" : "Connect");
+    if (state.isBlockedByWeeklyLimit) {
+      button.textContent = "Blocked";
+    } else {
+      button.textContent = state.isRunning ? "Stop" : "Connect";
+    }
     button.dataset.running = String(state.isRunning);
     button.disabled = state.isBlockedByWeeklyLimit;
   }
@@ -274,8 +276,8 @@ function onToggleClick() {
     return;
   }
 
-  const targetDialog = findTargetDialog();
-  if (!targetDialog) {
+  const scanRoot = getActiveTarget();
+  if (!scanRoot) {
     stopLoop();
     syncPanel();
     return;
@@ -287,16 +289,16 @@ function onToggleClick() {
     return;
   }
 
-  startLoop(targetDialog);
+  startLoop(scanRoot);
 }
 
-function startLoop(targetDialog) {
+function startLoop(targetRoot) {
   state.isRunning = true;
   state.loopToken += 1;
   const token = state.loopToken;
   state.nonMatchingProfiles.clear();
   state.sessionConnectCount = 0;
-  refreshDialogMetrics(targetDialog);
+  refreshDialogMetrics(targetRoot);
   updatePanel();
   runScrollLoop(token);
 }
@@ -320,34 +322,51 @@ async function runScrollLoop(token) {
       return;
     }
 
-    const targetDialog = findTargetDialog();
-    if (!targetDialog) {
+    const scanRoot = getActiveTarget();
+    if (!scanRoot) {
       stopLoop();
       syncPanel();
       return;
     }
 
-    const scanResult = refreshDialogMetrics(targetDialog);
+    const scanResult = refreshDialogMetrics(scanRoot);
     updatePanel();
 
-    const scrollContainer = findScrollContainer(targetDialog);
+    const scrollContainer = findScrollContainer();
     if (!scrollContainer) {
       stopLoop();
       updatePanel();
       return;
     }
 
-    const nextMatch = scanResult.matches.find((buttonElement) => {
-      return isElementVisibleInContainer(buttonElement, scrollContainer);
+    const nextReadyMatch = scanResult.matches.find((buttonElement) => {
+      return isElementReadyToClick(buttonElement, scrollContainer);
     });
 
-    if (nextMatch) {
-      nextMatch.setAttribute(PROCESSED_BUTTON_ATTR, "true");
-      nextMatch.click();
-      state.sessionConnectCount += 1;
-      updatePanel();
+    if (!nextReadyMatch && scanResult.matches.length > 0) {
+      const nextPendingMatch = scanResult.matches[0];
+      scrollMatchIntoView(nextPendingMatch, scrollContainer);
+      await waitRandom(1200, 2200);
 
-      await waitRandom(4000, 10000);
+      if (!state.isRunning || token !== state.loopToken) {
+        return;
+      }
+
+      continue;
+    }
+
+    if (nextReadyMatch) {
+      nextReadyMatch.setAttribute(PROCESSED_BUTTON_ATTR, "true");
+      const sentInvitation = await triggerConnection(nextReadyMatch, scrollContainer);
+
+      if (sentInvitation) {
+        state.sessionConnectCount += 1;
+        updatePanel();
+        await waitRandom(4000, 10000);
+      } else {
+        nextReadyMatch.removeAttribute(PROCESSED_BUTTON_ATTR);
+        await waitRandom(1500, 3000);
+      }
 
       if (!state.isRunning || token !== state.loopToken) {
         return;
@@ -362,16 +381,10 @@ async function runScrollLoop(token) {
       return;
     }
 
-    const previousTop = scrollContainer.scrollTop;
-    const nextTop = Math.min(
-      previousTop + Math.max(320, Math.floor(scrollContainer.clientHeight * 0.8)),
-      scrollContainer.scrollHeight
-    );
+    const previousTop = getScrollTop(scrollContainer);
+    const delta = Math.max(320, Math.floor(getScrollViewportHeight(scrollContainer) * 0.8));
 
-    scrollContainer.scrollTo({
-      top: nextTop,
-      behavior: "smooth"
-    });
+    scrollContainerBy(scrollContainer, delta);
 
     await waitRandom(4000, 10000);
 
@@ -379,10 +392,25 @@ async function runScrollLoop(token) {
       return;
     }
 
-    refreshDialogMetrics(targetDialog);
+    refreshDialogMetrics(scanRoot);
     updatePanel();
 
-    if (scrollContainer.scrollTop === previousTop && nextTop >= scrollContainer.scrollHeight) {
+    if (getScrollTop(scrollContainer) === previousTop) {
+      const loadMoreButton = findLoadMoreButton(scanRoot);
+      if (loadMoreButton) {
+        scrollMatchIntoView(loadMoreButton, scrollContainer);
+        await waitRandom(1200, 2200);
+
+        if (!state.isRunning || token !== state.loopToken) {
+          return;
+        }
+
+        if (isElementReadyToClick(loadMoreButton, scrollContainer)) {
+          loadMoreButton.click();
+          await waitRandom(2500, 4500);
+        }
+      }
+
       continue;
     }
   }
@@ -391,7 +419,7 @@ async function runScrollLoop(token) {
 function refreshDialogMetrics(targetDialog) {
   const scanResult = scanProfiles(targetDialog);
   state.lastCount = scanResult.totalProfiles;
-  state.lastMatchCount = scanResult.matches.length;
+  state.lastActionableMatchCount = scanResult.matches.length;
   return scanResult;
 }
 
@@ -407,10 +435,15 @@ function scanProfiles(targetDialog) {
     }
   }
 
-  const connectButtons = targetDialog.querySelectorAll('button[aria-label^="Invite "]');
+  const connectButtons = targetDialog.querySelectorAll([
+    'button[aria-label^="Invite "]',
+    'a[aria-label^="Invite "]',
+    'a[componentkey*="ConnectButtonstate"][componentkey$="_connect"]',
+    'button[componentkey*="ConnectButtonstate"][componentkey$="_connect"]'
+  ].join(", "));
 
   for (const button of connectButtons) {
-    const buttonElement = button instanceof HTMLButtonElement ? button : null;
+    const buttonElement = button instanceof HTMLElement ? button : null;
     if (!buttonElement) {
       continue;
     }
@@ -421,10 +454,12 @@ function scanProfiles(targetDialog) {
     const titleScore = scoreProfileTitle(profileTitle);
     const isProcessed = buttonElement.getAttribute(PROCESSED_BUTTON_ATTR) === "true";
     const isMatch = mutualCount >= MIN_MUTUAL_CONNECTIONS && titleScore.isMatch;
+    const isActionable = isDirectConnectControl(buttonElement);
 
     buttonElement.classList.toggle(MATCHED_BUTTON_CLASS, isMatch);
+    buttonElement.classList.toggle(PROCESSED_MATCHED_BUTTON_CLASS, isMatch && isProcessed);
 
-    if (isMatch && !isProcessed) {
+    if (isMatch && isActionable && !isProcessed) {
       matches.push(buttonElement);
     } else if (!isMatch) {
       buttonElement.removeAttribute(PROCESSED_BUTTON_ATTR);
@@ -444,6 +479,219 @@ function scanProfiles(targetDialog) {
     totalProfiles: uniqueProfiles.size,
     matches
   };
+}
+
+function isDirectConnectControl(element) {
+  return element instanceof HTMLButtonElement || isPreloadInviteLink(element) || isLinkedinConnectStateLink(element);
+}
+
+function isPreloadInviteLink(element) {
+  return element instanceof HTMLAnchorElement && element.getAttribute("href")?.includes("/preload/custom-invite/") === true;
+}
+
+function isLinkedinConnectStateLink(element) {
+  if (!(element instanceof HTMLAnchorElement)) {
+    return false;
+  }
+
+  const componentKey = element.getAttribute("componentkey") || "";
+  const ariaLabel = normalizeText(element.getAttribute("aria-label") || "");
+
+  return componentKey.includes("ConnectButtonstate")
+    && componentKey.endsWith("_connect")
+    && ariaLabel.startsWith("Invite ")
+    && ariaLabel.endsWith(" to connect");
+}
+
+async function triggerConnection(element, scrollContainer) {
+  if (!isElementReadyToClick(element, scrollContainer)) {
+    scrollMatchIntoView(element, scrollContainer);
+    await waitRandom(1200, 2200);
+  }
+
+  if (!isElementReadyToClick(element, scrollContainer)) {
+    return false;
+  }
+
+  element.click();
+
+  const inviteHandled = await handleInviteModal(element instanceof HTMLButtonElement ? 2500 : 10000);
+  if (inviteHandled) {
+    return true;
+  }
+
+  if (element instanceof HTMLButtonElement) {
+    return true;
+  }
+
+  if (hasWeeklyInvitationLimitAlert()) {
+    handleWeeklyLimitReached();
+  }
+
+  return false;
+}
+
+async function handleInviteModal(timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() < deadline) {
+    if (hasWeeklyInvitationLimitAlert()) {
+      return false;
+    }
+
+    const sendButton = findSendWithoutNoteButton();
+    if (sendButton) {
+      await waitRandom(1000, 2000);
+      sendButton.click();
+      await wait(1200);
+      return true;
+    }
+
+    await wait(250);
+  }
+
+  return false;
+}
+
+function findSendWithoutNoteButton() {
+  const dialog = findSendInviteModal();
+  if (!dialog) {
+    return null;
+  }
+
+  const buttons = queryAllDeep('button[aria-label], button', dialog);
+
+  for (const button of buttons) {
+    const buttonLabel = normalizeText(button.getAttribute("aria-label") || button.textContent || "");
+    if (buttonLabel === SEND_WITHOUT_NOTE_LABEL) {
+      return button instanceof HTMLButtonElement ? button : null;
+    }
+  }
+
+  return null;
+}
+
+function findSendInviteModal() {
+  const dialogs = queryAllDeep('[role="dialog"]');
+
+  for (const dialog of dialogs) {
+    const text = normalizeText(dialog.textContent || "");
+    if (!text.includes(INVITE_MODAL_TITLE)) {
+      continue;
+    }
+
+    const modal = dialog instanceof HTMLElement ? dialog : null;
+    if (!modal) {
+      continue;
+    }
+
+    const styles = getComputedStyle(modal);
+    if (styles.display === "none" || styles.visibility === "hidden") {
+      continue;
+    }
+
+    return modal;
+  }
+
+  return null;
+}
+
+function findLoadMoreButton(root) {
+  const buttons = queryAllDeep("button", root);
+
+  for (const button of buttons) {
+    if (!(button instanceof HTMLButtonElement) || button.disabled || button.getAttribute("aria-disabled") === "true") {
+      continue;
+    }
+
+    if (normalizeText(button.textContent || "") === "Load more") {
+      return button;
+    }
+  }
+
+  return null;
+}
+
+function queryAllDeep(selector, root = document) {
+  const results = [];
+  const seenRoots = new Set();
+
+  collectMatches(root);
+  return results;
+
+  function collectMatches(currentRoot) {
+    if (!currentRoot || seenRoots.has(currentRoot)) {
+      return;
+    }
+
+    seenRoots.add(currentRoot);
+
+    if ("querySelectorAll" in currentRoot) {
+      results.push(...currentRoot.querySelectorAll(selector));
+    }
+
+    const elements = "querySelectorAll" in currentRoot
+      ? currentRoot.querySelectorAll("*")
+      : [];
+
+    for (const element of elements) {
+      if (element instanceof HTMLElement && element.shadowRoot) {
+        collectMatches(element.shadowRoot);
+      }
+    }
+  }
+}
+
+function scrollMatchIntoView(element, scrollContainer) {
+  if (!element) {
+    return;
+  }
+
+  const card = findProfileCard(element) || element;
+
+  if (card instanceof HTMLElement) {
+    card.scrollIntoView({
+      block: "center",
+      inline: "nearest",
+      behavior: "smooth"
+    });
+  }
+
+  if (element instanceof HTMLElement) {
+    element.scrollIntoView({
+      block: "center",
+      inline: "nearest",
+      behavior: "smooth"
+    });
+  }
+
+  if (scrollContainer && !isElementVisibleInContainer(element, scrollContainer)) {
+    const containerRect = scrollContainer.getBoundingClientRect();
+    const elementRect = element.getBoundingClientRect();
+    const delta = elementRect.top - containerRect.top - (scrollContainer.clientHeight / 2) + (elementRect.height / 2);
+
+    scrollContainerBy(scrollContainer, delta);
+  }
+
+  if (!isElementFullyVisibleOnScreen(element)) {
+    const viewportTopMargin = 96;
+    const viewportBottomMargin = 16;
+    const rect = element.getBoundingClientRect();
+    let delta = 0;
+
+    if (rect.top < viewportTopMargin) {
+      delta = rect.top - viewportTopMargin - 12;
+    } else if (rect.bottom > window.innerHeight - viewportBottomMargin) {
+      delta = rect.bottom - (window.innerHeight - viewportBottomMargin) + 12;
+    }
+
+    if (delta !== 0) {
+      window.scrollBy({
+        top: delta,
+        behavior: "smooth"
+      });
+    }
+  }
 }
 
 function isElementVisibleInContainer(element, container) {
@@ -469,6 +717,28 @@ function isElementVisibleInContainer(element, container) {
     && rect.left < containerRect.right;
 }
 
+function isElementFullyVisibleOnScreen(element) {
+  if (!element) {
+    return false;
+  }
+
+  const rect = element.getBoundingClientRect();
+  const viewportTopMargin = 96;
+  const viewportSideMargin = 8;
+  const viewportBottomMargin = 16;
+
+  return rect.width > 0
+    && rect.height > 0
+    && rect.top >= viewportTopMargin
+    && rect.left >= viewportSideMargin
+    && rect.bottom <= window.innerHeight - viewportBottomMargin
+    && rect.right <= window.innerWidth - viewportSideMargin;
+}
+
+function isElementReadyToClick(element, container) {
+  return isElementVisibleInContainer(element, container) && isElementFullyVisibleOnScreen(element);
+}
+
 function hasWeeklyInvitationLimitAlert() {
   const alerts = document.querySelectorAll('[role="alert"]');
 
@@ -489,10 +759,6 @@ function handleWeeklyLimitReached() {
   }
 }
 
-function highlightMatchingProfiles(targetDialog) {
-  scanProfiles(targetDialog);
-}
-
 function getMutualConnectionCount(buttonElement) {
   const card = findProfileCard(buttonElement);
   if (!card) {
@@ -500,7 +766,8 @@ function getMutualConnectionCount(buttonElement) {
   }
 
   const mutualText = card.textContent || "";
-  const match = mutualText.match(/and\s+([\d,]+)\s+other mutual connection/i);
+  const match = mutualText.match(/and\s+([\d,]+)\s+other mutual connection/i)
+    || mutualText.match(/\b([\d,]+)\s+mutual connection/i);
 
   if (match) {
     return Number.parseInt(match[1].replaceAll(",", ""), 10) || 0;
@@ -542,10 +809,15 @@ function getProfileHref(buttonElement) {
 }
 
 function findProfileCard(buttonElement) {
+  const listItem = buttonElement.closest('[role="listitem"]');
+  if (listItem && listItem.querySelector('a[href*="/in/"]')) {
+    return listItem;
+  }
+
   let current = buttonElement.parentElement;
 
   while (current && current !== document.body) {
-    if (current.querySelector('a[href*="/in/"]')) {
+    if (current.querySelector('a[href*="/in/"]') && current.querySelector('[aria-label^="Invite "], [componentkey*="ConnectButtonstate"]')) {
       return current;
     }
 
@@ -609,26 +881,73 @@ function normalizeTitleForScoring(title) {
     .trim();
 }
 
-function findScrollContainer(targetDialog) {
-  const candidates = targetDialog.querySelectorAll("div, section");
-  let bestCandidate = null;
-  let bestScore = 0;
+function findScrollContainer() {
+  const candidates = Array.from(document.querySelectorAll("main, div, section"));
+    let bestCandidate = null;
+    let bestScore = 0;
 
-  for (const candidate of candidates) {
-    const styles = getComputedStyle(candidate);
-    const overflowY = styles.overflowY;
-    const isScrollable = (overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay")
-      && candidate.scrollHeight > candidate.clientHeight + 24;
+    for (const candidate of candidates) {
+      if (!(candidate instanceof HTMLElement)) {
+        continue;
+      }
 
-    const score = candidate.scrollHeight - candidate.clientHeight;
+      const styles = getComputedStyle(candidate);
+      const isScrollable = ["auto", "scroll", "overlay"].includes(styles.overflowY)
+        && candidate.scrollHeight > candidate.clientHeight + 20;
 
-    if (isScrollable && score > bestScore) {
-      bestCandidate = candidate;
-      bestScore = score;
+      if (!isScrollable) {
+        continue;
+      }
+
+      const visibilityScore = candidate.clientHeight;
+      const depthPenalty = candidate.querySelectorAll("main, div, section").length * 0.01;
+      const workspaceBonus = candidate.tagName === "MAIN" ? 1000 : 0;
+      const score = visibilityScore + workspaceBonus - depthPenalty;
+
+      if (score > bestScore) {
+        bestCandidate = candidate;
+        bestScore = score;
+      }
     }
+
+  return bestCandidate || document.scrollingElement || document.documentElement;
+}
+
+function getScrollTop(container) {
+  return isGlobalScrollContainer(container)
+    ? window.scrollY
+    : container.scrollTop;
+}
+
+function getScrollHeight(container) {
+  return isGlobalScrollContainer(container)
+    ? Math.max(document.documentElement.scrollHeight, document.body.scrollHeight)
+    : container.scrollHeight;
+}
+
+function getScrollViewportHeight(container) {
+  return isGlobalScrollContainer(container)
+    ? window.innerHeight
+    : container.clientHeight;
+}
+
+function isGlobalScrollContainer(container) {
+  return container === document.body || container === document.documentElement || container === document.scrollingElement;
+}
+
+function scrollContainerBy(container, delta) {
+  if (isGlobalScrollContainer(container)) {
+    window.scrollBy({
+      top: delta,
+      behavior: "smooth"
+    });
+    return;
   }
 
-  return bestCandidate || targetDialog;
+  container.scrollBy({
+    top: delta,
+    behavior: "smooth"
+  });
 }
 
 function injectPanelStyles() {
@@ -653,6 +972,15 @@ function injectPanelStyles() {
       box-shadow: 0 18px 36px rgba(3, 20, 40, 0.32);
       font: 500 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       backdrop-filter: blur(10px);
+    }
+
+    .${PANEL_ID}[data-mode="fixed"] {
+      position: fixed;
+      top: 88px;
+      right: 16px;
+      left: auto;
+      width: min(280px, calc(100vw - 32px));
+      max-height: calc(100vh - 104px);
     }
 
     .${PANEL_ID}__title {
@@ -714,6 +1042,11 @@ function injectPanelStyles() {
     .${MATCHED_BUTTON_CLASS} {
       border: 2px solid #d32f2f !important;
       box-shadow: 0 0 0 2px rgba(211, 47, 47, 0.18);
+    }
+
+    .${PROCESSED_MATCHED_BUTTON_CLASS} {
+      border: 2px solid #2e7d32 !important;
+      box-shadow: 0 0 0 2px rgba(46, 125, 50, 0.2);
     }
   `;
 
