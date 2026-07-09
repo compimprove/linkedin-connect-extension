@@ -3,6 +3,13 @@ const GROW_PATH = "/mynetwork/grow";
 const PANEL_ID = "linkedin-connect-panel";
 const MIN_MUTUAL_CONNECTIONS = 100;
 const MAX_CONNECTS_PER_SESSION = 70;
+const MAX_AUTO_REFRESH_ATTEMPTS = 3;
+const AUTO_REFRESH_RESUME_KEY = "linkedin-connect-auto-refresh-resume";
+const PANEL_MINIMIZED_KEY = "linkedin-connect-panel-minimized";
+const AUTO_RESUME_MAX_AGE_MS = 10 * 60 * 1000;
+const AUTO_REFRESH_DELAY_MS = 1500;
+const AUTO_RESUME_TIMEOUT_MS = 15000;
+const AUTO_RESUME_POLL_MS = 500;
 const MATCHED_BUTTON_CLASS = "linkedin-connect-match-button";
 const PROCESSED_MATCHED_BUTTON_CLASS = "linkedin-connect-processed-button";
 const PROCESSED_BUTTON_ATTR = "data-linkedin-connect-processed";
@@ -111,6 +118,11 @@ const state = {
   lastActionableMatchCount: 0,
   sessionConnectCount: 0,
   isBlockedByWeeklyLimit: false,
+  isAutoRefreshing: false,
+  isRecommendationListExhausted: false,
+  isPanelMinimized: readPanelMinimizedState(),
+  autoRefreshAttempts: 0,
+  autoRefreshTimeoutId: null,
   isSyncScheduled: false,
   nonMatchingProfiles: new Map()
 };
@@ -135,6 +147,8 @@ function startLinkedinConnect() {
     childList: true,
     subtree: true
   });
+
+  resumeLoopAfterRefreshIfNeeded();
 }
 
 function scheduleSync() {
@@ -206,9 +220,18 @@ function createPanel() {
   panel.id = PANEL_ID;
   panel.className = PANEL_ID;
 
+  const header = document.createElement("div");
+  header.className = `${PANEL_ID}__header`;
+
   const title = document.createElement("div");
   title.className = `${PANEL_ID}__title`;
   title.textContent = "Ready to connect";
+
+  const minimizeButton = document.createElement("button");
+  minimizeButton.type = "button";
+  minimizeButton.className = `${PANEL_ID}__minimize`;
+  minimizeButton.dataset.role = "minimize";
+  minimizeButton.addEventListener("click", onMinimizeClick);
 
   const status = document.createElement("div");
   status.className = `${PANEL_ID}__status`;
@@ -224,7 +247,10 @@ function createPanel() {
   list.className = `${PANEL_ID}__list`;
   list.dataset.role = "list";
 
-  panel.appendChild(title);
+  header.appendChild(title);
+  header.appendChild(minimizeButton);
+
+  panel.appendChild(header);
   panel.appendChild(status);
   panel.appendChild(button);
   panel.appendChild(list);
@@ -239,14 +265,26 @@ function updatePanel() {
   }
 
   const button = panel.querySelector('[data-role="toggle"]');
+  const minimizeButton = panel.querySelector('[data-role="minimize"]');
   const status = panel.querySelector('[data-role="status"]');
   const list = panel.querySelector('[data-role="list"]');
   const count = state.lastCount;
   const actionableMatchCount = state.lastActionableMatchCount;
+  const isMinimized = state.isPanelMinimized;
+
+  panel.dataset.minimized = String(isMinimized);
 
   if (status) {
-    if (state.isBlockedByWeeklyLimit) {
+    if (isMinimized) {
+      status.textContent = `${state.sessionConnectCount}/${MAX_CONNECTS_PER_SESSION} sent`;
+    } else if (state.isBlockedByWeeklyLimit) {
       status.textContent = "Blocked: LinkedIn weekly invitation limit reached. Automation is locked for this page.";
+    } else if (state.isAutoRefreshing) {
+      status.textContent = `Refreshing recommendation list (${state.autoRefreshAttempts}/${MAX_AUTO_REFRESH_ATTEMPTS})... Connected ${state.sessionConnectCount}/${MAX_CONNECTS_PER_SESSION}.`;
+    } else if (state.isRecommendationListExhausted) {
+      status.textContent = state.autoRefreshAttempts >= MAX_AUTO_REFRESH_ATTEMPTS
+        ? `${count} profiles found, no more recommendations are available after ${MAX_AUTO_REFRESH_ATTEMPTS} refresh attempts. Connected ${state.sessionConnectCount}/${MAX_CONNECTS_PER_SESSION}.`
+        : `${count} profiles found, no more recommendations are available in this list. Connected ${state.sessionConnectCount}/${MAX_CONNECTS_PER_SESSION}.`;
     } else {
       status.textContent = state.isRunning
         ? `${count} profiles found, ${actionableMatchCount} visible matches (>= ${MIN_MUTUAL_CONNECTIONS}). Connected ${state.sessionConnectCount}/${MAX_CONNECTS_PER_SESSION}.`
@@ -254,11 +292,32 @@ function updatePanel() {
     }
   }
 
+  if (minimizeButton) {
+    minimizeButton.textContent = isMinimized ? "+" : "Minimize";
+    minimizeButton.setAttribute("aria-label", isMinimized ? "Expand Ready to connect panel" : "Minimize Ready to connect panel");
+    minimizeButton.setAttribute("aria-expanded", String(!isMinimized));
+    minimizeButton.title = isMinimized ? "Expand" : "Minimize";
+  }
+
   if (button) {
     if (state.isBlockedByWeeklyLimit) {
-      button.textContent = "Blocked";
+      button.textContent = isMinimized ? "!" : "Blocked";
+      button.setAttribute("aria-label", "LinkedIn weekly invitation limit reached");
+      button.title = "Blocked";
+    } else if (state.isAutoRefreshing) {
+      button.textContent = isMinimized ? "X" : "Cancel refresh";
+      button.setAttribute("aria-label", "Cancel refresh");
+      button.title = "Cancel refresh";
+    } else if (state.isRecommendationListExhausted) {
+      button.textContent = isMinimized ? "R" : "Retry scan";
+      button.setAttribute("aria-label", "Retry scan");
+      button.title = "Retry scan";
     } else {
-      button.textContent = state.isRunning ? "Stop" : "Connect";
+      button.textContent = isMinimized
+        ? (state.isRunning ? "S" : "C")
+        : (state.isRunning ? "Stop" : "Connect");
+      button.setAttribute("aria-label", state.isRunning ? "Stop connecting" : "Start connecting");
+      button.title = state.isRunning ? "Stop" : "Connect";
     }
     button.dataset.running = String(state.isRunning);
     button.disabled = state.isBlockedByWeeklyLimit;
@@ -269,7 +328,19 @@ function updatePanel() {
   }
 }
 
+function onMinimizeClick() {
+  state.isPanelMinimized = !state.isPanelMinimized;
+  writePanelMinimizedState(state.isPanelMinimized);
+  updatePanel();
+}
+
 function onToggleClick() {
+  if (state.isAutoRefreshing) {
+    cancelScheduledAutoRefresh();
+    updatePanel();
+    return;
+  }
+
   if (state.isBlockedByWeeklyLimit || hasWeeklyInvitationLimitAlert()) {
     handleWeeklyLimitReached();
     updatePanel();
@@ -292,12 +363,26 @@ function onToggleClick() {
   startLoop(scanRoot);
 }
 
-function startLoop(targetRoot) {
+function startLoop(targetRoot, options = {}) {
+  const isResume = options.isResume === true;
   state.isRunning = true;
   state.loopToken += 1;
   const token = state.loopToken;
   state.nonMatchingProfiles.clear();
-  state.sessionConnectCount = 0;
+  state.sessionConnectCount = isResume
+    ? clampSessionConnectCount(options.sessionConnectCount)
+    : 0;
+  state.autoRefreshAttempts = isResume
+    ? clampAutoRefreshAttempts(options.refreshAttempts)
+    : 0;
+  state.isAutoRefreshing = false;
+  state.isRecommendationListExhausted = false;
+  state.autoRefreshTimeoutId = null;
+
+  if (!isResume) {
+    clearAutoRefreshState();
+  }
+
   refreshDialogMetrics(targetRoot);
   updatePanel();
   runScrollLoop(token);
@@ -409,11 +494,207 @@ async function runScrollLoop(token) {
           loadMoreButton.click();
           await waitRandom(2500, 4500);
         }
+
+        continue;
       }
 
-      continue;
+      handleRecommendationListExhausted();
+      return;
     }
   }
+}
+
+function handleRecommendationListExhausted() {
+  if (scheduleAutoRefreshAfterExhaustion()) {
+    return;
+  }
+
+  stopLoop();
+  state.isRecommendationListExhausted = true;
+  state.isAutoRefreshing = false;
+  clearAutoRefreshState();
+  updatePanel();
+}
+
+function scheduleAutoRefreshAfterExhaustion() {
+  const resumeState = readAutoRefreshState();
+  const currentAttempts = resumeState
+    ? clampAutoRefreshAttempts(resumeState.refreshAttempts)
+    : clampAutoRefreshAttempts(state.autoRefreshAttempts);
+
+  if (currentAttempts >= MAX_AUTO_REFRESH_ATTEMPTS) {
+    return false;
+  }
+
+  const nextAttempts = currentAttempts + 1;
+  const nextResumeState = {
+    shouldResume: true,
+    refreshAttempts: nextAttempts,
+    sessionConnectCount: clampSessionConnectCount(state.sessionConnectCount),
+    createdAt: Date.now()
+  };
+
+  if (!writeAutoRefreshState(nextResumeState)) {
+    return false;
+  }
+
+  stopLoop();
+  state.isAutoRefreshing = true;
+  state.isRecommendationListExhausted = false;
+  state.autoRefreshAttempts = nextAttempts;
+  updatePanel();
+
+  state.autoRefreshTimeoutId = window.setTimeout(() => {
+    state.autoRefreshTimeoutId = null;
+    window.location.reload();
+  }, AUTO_REFRESH_DELAY_MS);
+
+  return true;
+}
+
+function cancelScheduledAutoRefresh() {
+  if (state.autoRefreshTimeoutId) {
+    window.clearTimeout(state.autoRefreshTimeoutId);
+    state.autoRefreshTimeoutId = null;
+  }
+
+  clearAutoRefreshState();
+  state.isAutoRefreshing = false;
+  state.isRecommendationListExhausted = false;
+  stopLoop();
+}
+
+async function resumeLoopAfterRefreshIfNeeded() {
+  const resumeState = readAutoRefreshState();
+  if (!resumeState || !isGrowPage()) {
+    return;
+  }
+
+  if (hasWeeklyInvitationLimitAlert()) {
+    clearAutoRefreshState();
+    return;
+  }
+
+  state.sessionConnectCount = clampSessionConnectCount(resumeState.sessionConnectCount);
+  state.autoRefreshAttempts = clampAutoRefreshAttempts(resumeState.refreshAttempts);
+  state.isRecommendationListExhausted = false;
+  state.isAutoRefreshing = false;
+  syncPanel();
+  updatePanel();
+
+  const scanRoot = await waitForActiveTarget(AUTO_RESUME_TIMEOUT_MS);
+  if (!scanRoot) {
+    return;
+  }
+
+  clearAutoRefreshState();
+  startLoop(scanRoot, {
+    isResume: true,
+    refreshAttempts: resumeState.refreshAttempts,
+    sessionConnectCount: resumeState.sessionConnectCount
+  });
+}
+
+async function waitForActiveTarget(timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() < deadline) {
+    if (hasWeeklyInvitationLimitAlert()) {
+      handleWeeklyLimitReached();
+      return null;
+    }
+
+    const scanRoot = getActiveTarget();
+    if (scanRoot) {
+      return scanRoot;
+    }
+
+    await wait(AUTO_RESUME_POLL_MS);
+  }
+
+  return null;
+}
+
+function readAutoRefreshState() {
+  try {
+    const rawValue = window.sessionStorage.getItem(AUTO_REFRESH_RESUME_KEY);
+    if (!rawValue) {
+      return null;
+    }
+
+    const parsedValue = JSON.parse(rawValue);
+    if (!parsedValue || parsedValue.shouldResume !== true || typeof parsedValue.createdAt !== "number") {
+      clearAutoRefreshState();
+      return null;
+    }
+
+    if (Date.now() - parsedValue.createdAt > AUTO_RESUME_MAX_AGE_MS) {
+      clearAutoRefreshState();
+      return null;
+    }
+
+    return {
+      shouldResume: true,
+      refreshAttempts: clampAutoRefreshAttempts(parsedValue.refreshAttempts),
+      sessionConnectCount: clampSessionConnectCount(parsedValue.sessionConnectCount),
+      createdAt: parsedValue.createdAt
+    };
+  } catch (error) {
+    clearAutoRefreshState();
+    return null;
+  }
+}
+
+function writeAutoRefreshState(nextState) {
+  try {
+    window.sessionStorage.setItem(AUTO_REFRESH_RESUME_KEY, JSON.stringify(nextState));
+    return true;
+  } catch (error) {
+    // If sessionStorage is unavailable, fall back to the existing stop behavior.
+    return false;
+  }
+}
+
+function clearAutoRefreshState() {
+  try {
+    window.sessionStorage.removeItem(AUTO_REFRESH_RESUME_KEY);
+  } catch (error) {
+    // Ignore storage failures; the in-memory loop state still controls this page.
+  }
+}
+
+function readPanelMinimizedState() {
+  try {
+    return window.localStorage.getItem(PANEL_MINIMIZED_KEY) === "true";
+  } catch (error) {
+    return false;
+  }
+}
+
+function writePanelMinimizedState(isMinimized) {
+  try {
+    window.localStorage.setItem(PANEL_MINIMIZED_KEY, String(isMinimized));
+  } catch (error) {
+    // Ignore storage failures; the current in-memory minimized state still works.
+  }
+}
+
+function clampAutoRefreshAttempts(value) {
+  const parsedValue = Number.parseInt(value, 10);
+  if (!Number.isFinite(parsedValue)) {
+    return 0;
+  }
+
+  return Math.min(Math.max(parsedValue, 0), MAX_AUTO_REFRESH_ATTEMPTS);
+}
+
+function clampSessionConnectCount(value) {
+  const parsedValue = Number.parseInt(value, 10);
+  if (!Number.isFinite(parsedValue)) {
+    return 0;
+  }
+
+  return Math.min(Math.max(parsedValue, 0), MAX_CONNECTS_PER_SESSION);
 }
 
 function refreshDialogMetrics(targetDialog) {
@@ -555,20 +836,43 @@ async function handleInviteModal(timeoutMs) {
 
 function findSendWithoutNoteButton() {
   const dialog = findSendInviteModal();
-  if (!dialog) {
-    return null;
-  }
-
-  const buttons = queryAllDeep('button[aria-label], button', dialog);
+  const searchRoot = dialog || document;
+  const buttons = queryAllDeep('button[aria-label], button', searchRoot);
 
   for (const button of buttons) {
     const buttonLabel = normalizeText(button.getAttribute("aria-label") || button.textContent || "");
-    if (buttonLabel === SEND_WITHOUT_NOTE_LABEL) {
+    if (buttonLabel === SEND_WITHOUT_NOTE_LABEL && isInviteModalButton(button, dialog)) {
       return button instanceof HTMLButtonElement ? button : null;
     }
   }
 
   return null;
+}
+
+function isInviteModalButton(button, knownDialog) {
+  if (!(button instanceof HTMLButtonElement) || button.disabled || button.getAttribute("aria-disabled") === "true") {
+    return false;
+  }
+
+  if (knownDialog) {
+    return true;
+  }
+
+  let current = button.parentElement;
+  while (current && current !== document.body) {
+    if (normalizeText(current.textContent || "").includes(INVITE_MODAL_TITLE)) {
+      return true;
+    }
+
+    const root = current.getRootNode();
+    current = current.parentElement || (root instanceof ShadowRoot ? root.host : null);
+  }
+
+  if (document.body && normalizeText(document.body.textContent || "").includes(INVITE_MODAL_TITLE)) {
+    return true;
+  }
+
+  return false;
 }
 
 function findSendInviteModal() {
@@ -753,6 +1057,9 @@ function hasWeeklyInvitationLimitAlert() {
 }
 
 function handleWeeklyLimitReached() {
+  cancelScheduledAutoRefresh();
+  clearAutoRefreshState();
+
   if (!state.isBlockedByWeeklyLimit) {
     stopLoop();
     state.isBlockedByWeeklyLimit = true;
@@ -919,12 +1226,6 @@ function getScrollTop(container) {
     : container.scrollTop;
 }
 
-function getScrollHeight(container) {
-  return isGlobalScrollContainer(container)
-    ? Math.max(document.documentElement.scrollHeight, document.body.scrollHeight)
-    : container.scrollHeight;
-}
-
 function getScrollViewportHeight(container) {
   return isGlobalScrollContainer(container)
     ? window.innerHeight
@@ -974,6 +1275,15 @@ function injectPanelStyles() {
       backdrop-filter: blur(10px);
     }
 
+    .${PANEL_ID}[data-minimized="true"] {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      padding: 6px;
+      border-radius: 12px;
+    }
+
     .${PANEL_ID}[data-mode="fixed"] {
       position: fixed;
       top: 88px;
@@ -983,15 +1293,74 @@ function injectPanelStyles() {
       max-height: calc(100vh - 104px);
     }
 
+    .${PANEL_ID}[data-mode="fixed"][data-minimized="true"] {
+      width: auto;
+      max-width: calc(100vw - 32px);
+    }
+
+    .${PANEL_ID}__header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .${PANEL_ID}[data-minimized="true"] .${PANEL_ID}__header {
+      gap: 0;
+    }
+
     .${PANEL_ID}__title {
       font-size: 13px;
       font-weight: 700;
       letter-spacing: 0.01em;
+      white-space: nowrap;
+    }
+
+    .${PANEL_ID}[data-minimized="true"] .${PANEL_ID}__title {
+      display: none;
+    }
+
+    .${PANEL_ID}__minimize {
+      flex: 0 0 auto;
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      border-radius: 8px;
+      padding: 4px 8px;
+      background: rgba(255, 255, 255, 0.08);
+      color: #ffffff;
+      font: inherit;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .${PANEL_ID}__minimize:hover {
+      background: rgba(255, 255, 255, 0.16);
+    }
+
+    .${PANEL_ID}[data-minimized="true"] .${PANEL_ID}__minimize,
+    .${PANEL_ID}[data-minimized="true"] .${PANEL_ID}__button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 32px;
+      height: 32px;
+      margin: 0;
+      padding: 0;
+      border-radius: 8px;
+      font-size: 13px;
+      line-height: 1;
     }
 
     .${PANEL_ID}__status {
       margin-top: 6px;
       color: rgba(255, 255, 255, 0.82);
+    }
+
+    .${PANEL_ID}[data-minimized="true"] .${PANEL_ID}__status {
+      margin: 0;
+      font-size: 12px;
+      line-height: 1;
+      white-space: nowrap;
     }
 
     .${PANEL_ID}__button {
@@ -1009,6 +1378,10 @@ function injectPanelStyles() {
 
     .${PANEL_ID}__button[data-running="true"] {
       background: linear-gradient(135deg, #c62828, #8e0000);
+    }
+
+    .${PANEL_ID}[data-minimized="true"] .${PANEL_ID}__list {
+      display: none;
     }
 
     .${PANEL_ID}__list {

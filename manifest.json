@@ -4,9 +4,6 @@
   "description": "A Chrome extension that runs only on LinkedIn.",
   "version": "0.1.0",
   "minimum_chrome_version": "114",
-  "background": {
-    "service_worker": "background.js"
-  },
   "host_permissions": [
     "https://www.linkedin.com/*",
     "https://linkedin.com/*"

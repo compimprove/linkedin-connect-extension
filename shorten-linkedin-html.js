@@ -6,7 +6,7 @@ const path = require("path");
 const inputPath = path.resolve(process.cwd(), process.argv[2] || "linkedin.html");
 const outputPath = path.resolve(
   process.cwd(),
-  process.argv[3] || "linkedin-shorten.html",
+  process.argv[3] || `${inputPath.replace(/\.html$/, "")}-shortened.html`,
 );
 
 function stripTagBlocks(html, tagName) {
